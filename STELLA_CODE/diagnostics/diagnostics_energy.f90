@@ -141,7 +141,8 @@
 ! parallel_bc is that difference. It is zero without duplicated points (no
 ! linked or periodic modes) and, for the nonlinearity, with self-periodic
 ! boundaries, where the two planes hold the same modes. The implicit-operator
-! and hyper-dissipation probes are not included.
+! probes (including the perpendicular hyperdissipation) are not included; the
+! z and vpa hyperdissipation rates are explicit and are included.
 !
 ! Implicit terms
 ! --------------
@@ -156,8 +157,13 @@
 ! phi_mid = (phi_a+phi_b)/2. The columns of implicit terms are therefore
 ! solver-probe dW/dt values, in the same full-rate h-kernel units as the
 ! explicit columns. This includes the field-energy change caused by the
-! solver. The hyper columns use the same midpoint form on their advancer
-! increments. With drifts_implicit the single implicit solve contains
+! solver. The perpendicular hyper column uses the same midpoint form on its
+! split advancer g -> g / (1 + dt D (kperp^2/kperp2max)^2). The z and vpa hyper
+! columns are not probes: advance_hyper_zed/_vpa are terms of the explicit RK
+! right-hand side (advance_hyper_explicit), so they are projected like the
+! other explicit terms, (h, L_hyp g) at t_n. (A one-step Euler probe with the
+! midpoint h would miss O(D dt) of their energy change: about half of
+! D dt |dg|^2 per step.) With drifts_implicit the single implicit solve contains
 ! streaming, magnetic drifts and drive. Its final pass is g_b = Sweep[rhs],
 ! with rhs = get_gke_rhs(g_a, phi_theta) and Sweep = L^{-1} the bidiagonal z
 ! sweep. Both rhs and L are sums of linear term-wise pieces, so
@@ -470,7 +476,7 @@ contains
 
       ! The implicit-operator endpoint probes need their own g/field copies and
       ! a save buffer for the global vpa weights. Allocate them only when the diagnostic can
-      ! actually probe an implicit operator (or the implicit hyper advancers).
+      ! actually probe an implicit operator (or the split perpendicular hyper advancer).
       probe_active = (stream_implicit .and. include_parallel_streaming) .or. &
                      (mirror_implicit .and. include_mirror) .or. &
                      (collisions_implicit .and. include_collisions) .or. hyper_dissipation
@@ -1067,9 +1073,9 @@ contains
    !> op_id: 1 = implicit streaming (+ implicit drifts/drive lump)
    !>        2 = implicit mirror
    !>        3 = implicit collisions
-   !>        4 = hyp_vpa increment (midpoint h)
-   !>        5 = hyp_zed increment (midpoint h)
    !>        6 = hyp_perp increment (midpoint h)
+   !> (4 and 5 were the hyp_vpa/hyp_zed probes; those terms are explicit RK
+   !>  terms and are now projected at t_n like the other explicit terms.)
    subroutine probe_implicit_operator(op_id, sum_spec, sum_total, term_kxkyz, term_vmu, term_xy_z, write_xy)
 
       use mp, only: proc0, max_allreduce
@@ -1083,7 +1089,7 @@ contains
       use gk_implicit_terms, only: advance_implicit_terms
       use gk_mirror, only: advance_mirror_implicit
       use dissipation_and_collisions, only: advance_collisions_implicit
-      use dissipation_hyper, only: advance_hyper_dissipation, advance_hyper_zed, advance_hyper_vpa
+      use dissipation_hyper, only: advance_hyper_dissipation
       use timers, only: time_implicit_advance, time_field_solve, time_mirror, time_collisions
 
       implicit none
@@ -1139,16 +1145,6 @@ contains
          energy_diag%bpar_probe = energy_diag%bpar_work
          call advance_collisions_implicit(.false., energy_diag%phi_probe, energy_diag%apar_probe, &
                                          energy_diag%bpar_probe, energy_diag%g_probe)
-      case (4)
-         energy_diag%g_probe = energy_diag%g_work
-         energy_diag%g_increment_work = 0.
-         call advance_hyper_vpa(energy_diag%g_probe, energy_diag%g_increment_work)
-         energy_diag%g_probe = energy_diag%g_probe + energy_diag%g_increment_work
-      case (5)
-         energy_diag%g_probe = energy_diag%g_work
-         energy_diag%g_increment_work = 0.
-         call advance_hyper_zed(energy_diag%g_probe, energy_diag%g_increment_work)
-         energy_diag%g_probe = energy_diag%g_probe + energy_diag%g_increment_work
       case (6)
          energy_diag%g_probe = energy_diag%g_work
          call advance_hyper_dissipation(energy_diag%g_probe)
@@ -1552,9 +1548,16 @@ contains
          !--------------------------------------------------------------------
          if (energy_diagnostics_debug) call time_message(.false., time_energy_terms(:, 3), 'energy diss_vpa')
          if (do_hyp_vpa) then
-            call probe_implicit_operator(4, energy_diag%diss_vpa_spec, diss_vpa_sum, &
-                                         energy_diag%diss_vpa_kxkyz, energy_diag%diss_vpa_vmu, &
-                                         energy_diag%diss_vpa_xy_z, write_energy_xy)
+            ! The vpa hyperdissipation is a term of the explicit RK right-hand
+            ! side (advance_hyper_explicit), so it is projected like the other
+            ! explicit terms: (h, L_hyp g) at t_n.
+            term_rhs = 0.
+            call advance_hyper_vpa(g, term_rhs)
+            term_rhs = term_rhs / code_dt
+            energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
+            call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%diss_vpa_spec, diss_vpa_sum, &
+                                     energy_diag%diss_vpa_kxkyz, write_energy_xy, energy_diag%diss_vpa_xy_z)
+            if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%diss_vpa_vmu)
          else
             diss_vpa_sum = 0.
             energy_diag%diss_vpa_spec = 0.
@@ -1566,9 +1569,14 @@ contains
          !--------------------------------------------------------------------
          if (energy_diagnostics_debug) call time_message(.false., time_energy_terms(:, 4), 'energy diss_zed')
          if (do_hyp_zed) then
-            call probe_implicit_operator(5, energy_diag%diss_zed_spec, diss_zed_sum, &
-                                         energy_diag%diss_zed_kxkyz, energy_diag%diss_zed_vmu, &
-                                         energy_diag%diss_zed_xy_z, write_energy_xy)
+            ! Explicit RK term like hyp_vpa: endpoint projection (h, L_hyp g).
+            term_rhs = 0.
+            call advance_hyper_zed(g, term_rhs)
+            term_rhs = term_rhs / code_dt
+            energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
+            call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%diss_zed_spec, diss_zed_sum, &
+                                     energy_diag%diss_zed_kxkyz, write_energy_xy, energy_diag%diss_zed_xy_z)
+            if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%diss_zed_vmu)
          else
             diss_zed_sum = 0.
             energy_diag%diss_zed_spec = 0.

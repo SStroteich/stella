@@ -600,6 +600,49 @@ def test_explicit_trapezoid_closure(stella_version):
         assert 3.0 <= ratio <= 6.0, f'{label}: trapezoid residual is not second order in dt (ratio {ratio:.3f})'
 
 #-------------------------------------------------------------------------------
+# The z and vpa hyperdissipation are terms of the explicit RK right-hand side
+# (advance_hyper_explicit), so their columns are endpoint projections like the
+# other explicit terms. The decks are the strict explicit decks with one hyper
+# term on at D = 20 (D dt = 0.1 at the grid scale).
+def _hyper_explicit_deck_text(term, delt, nstep):
+    text = (pathlib.Path(__file__).parent / 'energy_closure_explicit.in').read_text()
+    block = ('  hyper_dissipation = .true.\n/\n'
+             '&hyper_dissipation\n'
+             '  include_perpendicular_hyper_dissipation = .false.\n'
+             f"  include_vpa_hyper_dissipation = {'.true.' if term == 'vpa' else '.false.'}\n"
+             f"  include_zed_hyper_dissipation = {'.true.' if term == 'zed' else '.false.'}\n"
+             '  d_vpa = 20.0\n  d_zed = 20.0\n/\n')
+    for old, new in (('  hyper_dissipation = .false.\n/\n', block),
+                     ('  nstep = 12\n', f'  nstep = {nstep}\n'),
+                     ('  delt = 0.005\n', f'  delt = {delt}\n')):
+        assert text.count(old) == 1, f'deck template changed: {old!r}'
+        text = text.replace(old, new)
+    return text
+
+@pytest.mark.parametrize('term,col', [('zed', 12), ('vpa', 11)])
+def test_explicit_hyper_trapezoid_closure(term, col, stella_version):
+    """Explicit z / vpa hyperdissipation closes at second order in dt.
+
+    Measured (last row): zed 6.0e-4 / 1.3e-4 (ratio 4.6), vpa 7.3e-5 / 1.9e-5
+    (ratio 3.9); the same deck without hyper gives 7.3e-4 / 1.6e-4. The former
+    one-step Euler probe with the midpoint h gave vpa 7.1e-3 / 3.6e-3
+    (ratio 2.0, first order) and zed ratio 0.4.
+    """
+    rel = []
+    for delt, nstep in ((0.005, 12), (0.0025, 24)):
+        key = f'hyper_explicit_{term}_{nstep}'
+        res = run_generated_case(_hyper_explicit_deck_text(term, delt, nstep), key, stella_version)
+        a = np.loadtxt(res['energy'], comments='#')
+        assert np.all(np.isfinite(a)), f'{key}: non-finite .energy value'
+        assert np.isclose(a[-1, 0], 0.06, atol=1e-12), f'{key}: final time {a[-1, 0]} != 0.06'
+        assert np.max(np.abs(a[1:, col])) > 0.0, f'{key}: hyper column is zero'
+        rel.append(_trapezoid_gap(a, len(a) - 1))
+    ratio = abs(rel[0] / rel[1])
+    print(f'  hyp_{term} explicit trapezoid residual: dt = {rel[0]:+.3e}, dt/2 = {rel[1]:+.3e}, ratio = {ratio:.3f}')
+    assert abs(rel[0]) < 2e-3, f'hyp_{term}: trapezoid residual {rel[0]:.3e} >= 2e-3'
+    assert 3.0 <= ratio <= 6.0, f'hyp_{term}: trapezoid residual is not second order in dt (ratio {ratio:.3f})'
+
+#-------------------------------------------------------------------------------
 def test_implicit_trapezoid_closure(stella_version):
     """Implicit decks close with the trapezoid rule, at first order in dt.
 

@@ -4,15 +4,19 @@
 # Exercises the free-energy closure under several electron models and
 # configurations, and checks the closure arithmetic and the NetCDF outputs.
 #
-# The closure writes an 18-column '.energy' ascii file:
+# The closure writes a 19-column '.energy' ascii file:
 #   time, particle_energy, field_energy, total_energy, dedt_particle,
 #   dedt_field, dedt_total, dedt_projected, drive, heat_sources, collisions,
-#   diss_vpa, diss_zed, diss_perp, drifts, streaming, mirror, nonlinearity
+#   diss_vpa, diss_zed, diss_perp, drifts, streaming, mirror, nonlinearity,
+#   parallel_bc
 # where particle_energy = P_g = project(g,g), field_energy = E_chi,
 # total_energy = W_total = P_g + E_chi, and the term columns are full-rate
 # h-kernel projections (h,L_i g)_K. dedt_projected is their sum (a projection
 # identity at t_n); dedt_total = dW_total/dt is the exact two-level change.
 # They agree only to O(dt) on a fully explicit deck, and are reported separately.
+# parallel_bc is the energy change of the overwrite of the duplicated z points
+# (chain joins, ends of periodic modes) that the time advance applies after
+# every step; it is nonzero only at z = +-pi and is part of dedt_projected.
 #
 # Cases (each run once, results cached):
 #   kinetic         : linear, kinetic electrons (2 species)
@@ -29,10 +33,11 @@
 #   exact_zero      : drive/drifts/streaming/mirror/hyper off (columns = 0)
 #   ascii_only      : write_energy on, kxkyz/vmu NetCDF off
 #
-# Checks per physics case: ascii produced (18 cols), particle/field energy split,
+# Checks per physics case: ascii produced (19 cols), particle/field energy split,
 # dedt_total finite-difference consistency, NetCDF closure vars, per-mode identity,
 # and kxkyz / vmu cross-representation consistency (both match the ASCII column).
 # Extra checks: per-species files, default-off gating, exact-zero guards,
+# parallel_bc (0 on linear decks; z = +-pi only; per boundary option),
 # ASCII-only path.
 ################################################################################
 
@@ -228,13 +233,13 @@ def result(request, stella_version):
 
 #-------------------------------------------------------------------------------
 def test_energy_ascii_file_produced(result):
-    """'.energy' exists, is finite, and has 18 columns (and nstep+1 rows)."""
+    """'.energy' exists, is finite, and has 19 columns (and nstep+1 rows)."""
     energy = result['energy']
     assert energy.exists(), f'.energy file {energy} not produced.'
     data = np.loadtxt(energy, dtype='float', comments='#')
     assert data.ndim == 2, f'expected 2D data, got shape {data.shape}'
     nrows, ncols = data.shape
-    assert ncols == 18, f'expected 18 columns, got {ncols}'
+    assert ncols == 19, f'expected 19 columns, got {ncols}'
     assert nrows >= 2, f'expected >= 2 rows, got {nrows}'
     assert np.all(np.isfinite(data)), 'non-finite values in .energy file'
 
@@ -326,8 +331,10 @@ def test_nonlinear_endpoint_columns(stella_version):
     """Fully explicit nonlinear decks: all columns finite, the projection
     identity holds, and the runtime flag is fully explicit.
 
-    The endpoint gap (dedt_total - dedt_projected) and its ratio with dt are
-    printed and recorded. The gap and its ratio are NOT asserted here.
+    With the parallel_bc column in dedt_projected, the endpoint gap
+    (dedt_total - dedt_projected) is a pure time-stepping error: it must be
+    small and halve with dt. The measured gap/dedt_total is 1.9e-3 at dt and
+    9.5e-4 at dt/2 (ratio 2.006).
     """
     data = {}
     for key, input_file in NONLINEAR_ENDPOINT_FILES.items():
@@ -338,7 +345,7 @@ def test_nonlinear_endpoint_columns(stella_version):
             f'{input_file}: check_numerical_inputs did not set fully_explicit'
         a = np.loadtxt(res['energy'], comments='#')
         assert np.all(np.isfinite(a)), f'{input_file}: non-finite .energy value'
-        assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12), \
+        assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12), \
             f'{input_file}: dedt_projected is not the sum of the term columns'
         data[key] = a
 
@@ -360,6 +367,88 @@ def test_nonlinear_endpoint_columns(stella_version):
     print(f'    gap(dt)/gap(dt/2) = {gap1/gap2:.4f}')
     print(f'    max |nonlinearity| / |dedt_total|: '
           f'{max(np.max(np.abs(d1[1:, 17]) / np.maximum(np.abs(d1[1:, 6]), 1e-30)), np.max(np.abs(d2[1:, 17]) / np.maximum(np.abs(d2[1:, 6]), 1e-30))):.3e}')
+    assert abs(gap1 / d1[i, 6]) < 1e-2, \
+        f'nonlinear endpoint gap/dedt_total = {gap1/d1[i, 6]:.3e} is too large'
+    assert 1.5 < gap1 / gap2 < 2.5, \
+        f'nonlinear endpoint gap does not halve with dt: ratio = {gap1/gap2:.3f}'
+
+#-------------------------------------------------------------------------------
+#        parallel_bc: energy change of the overwrite of duplicated z points
+#-------------------------------------------------------------------------------
+# The time advance overwrites one copy of each duplicated z point (z = +-pi of
+# linked segments, and the ends of the periodic zonal modes) with the other.
+# Only the nonlinearity gives different rates at the two copies, so
+# parallel_bc is exactly 0 on linear decks and is nonzero only at the two end
+# z planes. The decks below are energy_nonlinear_explicit.in at large
+# amplitude (phiinit = 1e6, so the nonlinear rates are well above round-off),
+# jtwist = 1 (so the ky > 0 modes form chains with real joins), dt/2 (so the
+# ExB CFL condition does not change the time step) and kxkyz output on.
+# Expected per boundary option:
+#   linked        : joins (ky > 0) and zonal ends (ky = 0)
+#   zero          : zonal ends only (no joins)
+#   self-periodic : nothing is overwritten from a different rate -> 0
+PARALLEL_BC_OPTIONS = ['linked', 'zero', 'self-periodic']
+
+def _parallel_bc_deck_text(boundary_option):
+    text = (pathlib.Path(__file__).parent / 'energy_nonlinear_explicit.in').read_text()
+    for old, new in (("phiinit = 0.01", "phiinit = 1.0e6"),
+                     ("jtwist = 3", "jtwist = 1"),
+                     ("  delt = 0.005\n", "  delt = 0.0025\n"),
+                     ("write_energy_kxkyz = .false.", "write_energy_kxkyz = .true."),
+                     ("boundary_option = 'linked'", f"boundary_option = '{boundary_option}'")):
+        assert text.count(old) == 1, f'deck template changed: {old!r}'
+        text = text.replace(old, new)
+    return text
+
+def test_parallel_bc_zero_on_linear_decks(result):
+    """Linear decks: both copies of a duplicated point have the same rate,
+    so the overwrite changes nothing and parallel_bc is exactly 0."""
+    if result['name'].startswith('nonlinear'):
+        pytest.skip('nonlinear deck')
+    data = np.loadtxt(result['energy'], comments='#')
+    assert np.all(data[:, 18] == 0.0), \
+        f"{result['name']}: parallel_bc is not exactly 0 on a linear deck (max {np.max(np.abs(data[:, 18])):.3e})"
+
+@pytest.mark.parametrize('boundary_option', PARALLEL_BC_OPTIONS)
+def test_parallel_bc_boundary_options(boundary_option, stella_version):
+    """parallel_bc per boundary option: located at z = +-pi only, carried by
+    the expected ky modes, included in dedt_projected; the nonlinearity
+    column itself stays conservative."""
+    key = f'parallel_bc_{boundary_option}'
+    res = run_generated_case(_parallel_bc_deck_text(boundary_option), key, stella_version)
+    assert 'CHANGING TIME STEP' not in res['stdout'], f'{key}: the time step changed'
+    a = np.loadtxt(res['energy'], comments='#')
+    assert np.all(np.isfinite(a)), f'{key}: non-finite .energy value'
+    terms = a[1:, 8:19]
+    scale = np.max(np.abs(terms))
+    # The ascii values carry 9 significant digits; check the identity relatively.
+    assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), rtol=0, atol=1e-7 * scale), \
+        f'{key}: dedt_projected is not the sum of the term columns'
+    # The nonlinearity conserves energy, also at large amplitude.
+    assert np.max(np.abs(a[1:, 17])) < 1e-10 * scale, \
+        f'{key}: nonlinearity column is not conservative ({np.max(np.abs(a[1:, 17]))/scale:.3e} of the largest term)'
+
+    ds = xr.open_dataset(res['nc'])
+    pbc = ds['parallel_bc_kxkyz']
+    assert pbc.dims[3] == 'zed' and pbc.dims[5] == 'ky', f'unexpected dims {pbc.dims}'
+    x = np.abs(pbc.values[1:])
+    ky = ds['ky'].values
+    ds.close()
+    assert np.all(x[:, :, :, 1:-1, :, :] == 0.0), \
+        f'{key}: parallel_bc_kxkyz is nonzero away from z = +-pi'
+    per_ky = x.max(axis=(0, 1, 2, 3, 4))
+    if boundary_option == 'self-periodic':
+        assert np.all(a[:, 18] == 0.0) and np.all(per_ky == 0.0), \
+            f'{key}: parallel_bc is not exactly 0 for self-periodic boundaries'
+        return
+    # Well above round-off: at least 1e-7 of the largest term (measured: linked
+    # 3e-5, zero 2e-6 of |dedt_total|).
+    assert np.max(np.abs(a[1:, 18])) > 1e-7 * scale, f'{key}: parallel_bc is at round-off'
+    assert per_ky[ky == 0.0].max() > 0.0, f'{key}: no zonal-end contribution'
+    if boundary_option == 'linked':
+        assert per_ky[ky > 0.0].max() > 0.0, f'{key}: no chain-join contribution for ky > 0'
+    else:
+        assert np.all(per_ky[ky > 0.0] == 0.0), f'{key}: ky > 0 contribution without linked chains'
 
 #-------------------------------------------------------------------------------
 def _changing_time_step_istep(stdout, label):
@@ -419,7 +508,7 @@ def _run_implicit_variant(text, key, stella_version):
     res = run_generated_case(text, key, stella_version)
     a = np.loadtxt(res['energy'], comments='#')
     assert np.all(np.isfinite(a)), f'{key}: non-finite .energy value'
-    assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12), \
+    assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12), \
         f'{key}: dedt_projected is not the sum of the term columns'
     return a
 
@@ -553,7 +642,7 @@ def test_implicit_driveoff_resolved_case(stella_version):
     W = a[:, 3]
     sum_probe = a[:, 15] + a[:, 16]
     assert np.all(np.isfinite(a))
-    assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12)
+    assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12)
     assert np.max(np.abs(sum_probe[1:] / W[1:])) <= 2e-2, \
         f'resolved |streaming+mirror|/W = {np.max(np.abs(sum_probe[1:]/W[1:])):.3e} > 2e-2'
     assert np.max(np.abs(a[1:, 6] / W[1:])) <= 2e-2, \
@@ -680,7 +769,7 @@ def test_resolved_collision_probe(stella_version):
         res = run_case(SPECIAL_FILES[key], key, stella_version)
         a = np.loadtxt(res['energy'], comments='#')
         assert np.all(np.isfinite(a)), f'{key}: non-finite .energy value'
-        assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12), \
+        assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12), \
             f'{key}: dedt_projected is not the sum of the term columns'
         assert np.all(a[:, 10] <= 0.0), \
             f'{key}: resolved collision probe is not dissipative: {a[:, 10]}'
@@ -717,7 +806,7 @@ def test_netcdf_energy_variables(result):
     kxkyz_vars = ['particle_energy_kxkyz', 'field_energy_kxkyz', 'dedt_projected_kxkyz',
                   'drive_kxkyz', 'collisions_kxkyz', 'diss_vpa_kxkyz', 'diss_zed_kxkyz',
                   'diss_perp_kxkyz', 'nonlinearity_kxkyz', 'streaming_kxkyz',
-                  'mirror_kxkyz', 'drifts_kxkyz']
+                  'mirror_kxkyz', 'drifts_kxkyz', 'parallel_bc_kxkyz']
     for v in kxkyz_vars:
         assert v in ds.variables, f'NetCDF var {v} missing.'
         assert np.all(np.isfinite(ds[v].values)), f'NetCDF var {v} not finite.'
@@ -725,7 +814,7 @@ def test_netcdf_energy_variables(result):
     vmu_vars = ['particle_energy_vmu', 'field_energy_vmu', 'dedt_projected_vmu',
                 'drive_vmu', 'collisions_vmu', 'diss_vpa_vmu', 'diss_zed_vmu',
                 'diss_perp_vmu', 'nonlinearity_vmu', 'streaming_vmu',
-                'mirror_vmu', 'drifts_vmu']
+                'mirror_vmu', 'drifts_vmu', 'parallel_bc_vmu']
     for v in vmu_vars:
         assert v in ds.variables, f'NetCDF var {v} missing.'
         assert np.all(np.isfinite(ds[v].values)), f'NetCDF var {v} not finite.'
@@ -736,7 +825,7 @@ def test_netcdf_energy_variables(result):
           ds['diss_vpa_kxkyz'].values[-1] + ds['diss_zed_kxkyz'].values[-1] +
           ds['diss_perp_kxkyz'].values[-1] + ds['nonlinearity_kxkyz'].values[-1] +
           ds['streaming_kxkyz'].values[-1] + ds['mirror_kxkyz'].values[-1] +
-          ds['drifts_kxkyz'].values[-1])
+          ds['drifts_kxkyz'].values[-1] + ds['parallel_bc_kxkyz'].values[-1])
     # The identity is exact in double precision. Single-precision storage
     # rounds each array independently, so the stored sum closes only to
     # ~1e-7 * max|term|.
@@ -870,9 +959,9 @@ def test_per_species_output(stella_version):
     assert ion.exists() and elec.exists(), 'per-species files not produced.'
     di = np.loadtxt(ion, dtype='float', comments='#')
     de = np.loadtxt(elec, dtype='float', comments='#')
-    # 12 columns: time, energy, dedt_proj, drive, coll, diss_vpa, diss_zed,
-    #             diss_perp, nonlinearity, streaming, mirror, drifts
-    assert di.shape[1] == 12 and de.shape[1] == 12
+    # 13 columns: time, energy, dedt_proj, drive, coll, diss_vpa, diss_zed,
+    #             diss_perp, nonlinearity, streaming, mirror, drifts, parallel_bc
+    assert di.shape[1] == 13 and de.shape[1] == 13
     comb = np.loadtxt(res['energy'], dtype='float', comments='#')
     # per-species particle energy (col 1) summed = combined particle_energy (col 1)
     assert np.allclose(di[:, 1] + de[:, 1], comb[:, 1], rtol=1e-3, atol=1e-12), \
@@ -884,7 +973,7 @@ def test_default_off_gating(stella_version):
     res = run_case(SPECIAL_FILES['default_off'], 'default_off', stella_version)
     assert not res['energy'].exists(), '.energy file should not be produced when write_energy is off.'
     ds = xr.open_dataset(res['nc'])
-    energy_vars = [v for v in ds.variables if 'energy' in v or v.startswith(('particle_', 'dedt_proj', 'drive_', 'diss_', 'streaming_', 'mirror_', 'drifts_', 'nonlinearity_', 'collisions_', 'field_'))]
+    energy_vars = [v for v in ds.variables if 'energy' in v or v.startswith(('particle_', 'dedt_proj', 'drive_', 'diss_', 'streaming_', 'mirror_', 'drifts_', 'nonlinearity_', 'collisions_', 'field_', 'parallel_bc_'))]
     assert not any(('kxkyz' in v or 'vmu' in v) for v in energy_vars), \
         f'free-energy NetCDF vars leaked when off: {energy_vars}'
     ds.close()
@@ -905,7 +994,7 @@ def test_missing_term_gating(input_file, term, stella_version):
     data = np.loadtxt(res['out'], skiprows=2)
     assert np.all(np.isfinite(data[:, 2])), 'the gated run produced a non-finite |phi|^2.'
     ds = xr.open_dataset(res['nc'])
-    energy_vars = [v for v in ds.variables if 'energy' in v or v.startswith(('particle_', 'dedt_proj', 'drive_', 'diss_', 'streaming_', 'mirror_', 'drifts_', 'nonlinearity_', 'collisions_', 'field_'))]
+    energy_vars = [v for v in ds.variables if 'energy' in v or v.startswith(('particle_', 'dedt_proj', 'drive_', 'diss_', 'streaming_', 'mirror_', 'drifts_', 'nonlinearity_', 'collisions_', 'field_', 'parallel_bc_'))]
     assert not any(('kxkyz' in v or 'vmu' in v) for v in energy_vars), \
         f'free-energy NetCDF vars leaked past the {term} gate: {energy_vars}'
     ds.close()
@@ -919,7 +1008,7 @@ def test_zonal_mbr_implicit_probe_record(stella_version):
     assert res['energy'].exists(), '.energy file not produced for zonal MBR.'
     a = np.loadtxt(res['energy'], comments='#')
     assert np.all(np.isfinite(a))
-    assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12)
+    assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12)
     W = a[-1, 3]
     print(f'  zonal MBR implicit: streaming/W = {a[-1,15]/W:.3e}, '
           f'mirror/W = {a[-1,16]/W:.3e}, W_total = {W:.6e}')
@@ -943,7 +1032,7 @@ def test_zonal_mbr_explicit_endpoint_record(stella_version):
         res = run_generated_case(text, key, stella_version)
         a = np.loadtxt(res['energy'], comments='#')
         assert np.all(np.isfinite(a)), f'{key}: non-finite .energy value'
-        assert np.allclose(a[:, 7], np.sum(a[:, 8:18], axis=1), atol=1e-12), \
+        assert np.allclose(a[:, 7], np.sum(a[:, 8:19], axis=1), atol=1e-12), \
             f'{key}: dedt_projected is not the sum of the term columns'
         gap = a[-1, 6] - a[-1, 7]
         gaps[key] = gap
@@ -985,7 +1074,7 @@ def test_hyper_terms_nonzero(result):
     data = np.loadtxt(result['energy'], dtype='float', comments='#')
     for col, name in ((11, 'diss_vpa'), (12, 'diss_zed'), (13, 'diss_perp')):
         assert np.any(np.abs(data[:, col]) > 0.0), f'{name} is identically zero'
-    assert np.allclose(data[:, 7], np.sum(data[:, 8:18], axis=1), atol=1e-12), \
+    assert np.allclose(data[:, 7], np.sum(data[:, 8:19], axis=1), atol=1e-12), \
         'projection identity does not close with the hyper terms on'
 
 #-------------------------------------------------------------------------------
@@ -1002,14 +1091,14 @@ def test_hyper_salpha_uses_the_shared_ksqr_model(stella_version):
 #-------------------------------------------------------------------------------
 def test_exact_zero_guards(stella_version):
     """When drive/drifts/streaming/mirror/hyper are off, the corresponding term
-    columns (cols 9..18) are exactly 0 and the projection identity still closes."""
+    columns (cols 9..19) are exactly 0 and the projection identity still closes."""
     res = run_case(SPECIAL_FILES['exact_zero'], 'exact_zero', stella_version)
     data = np.loadtxt(res['energy'], dtype='float', comments='#')
-    # cols 9..18 are the 10 term columns (drive...nonlinearity). The exact-change
+    # cols 9..19 are the 11 term columns (drive...parallel_bc). The exact-change
     # columns (4..7) are not terms and need not be zero.
-    assert np.all(data[:, 8:18] == 0.0), 'off term columns should be exactly zero.'
+    assert np.all(data[:, 8:19] == 0.0), 'off term columns should be exactly zero.'
     # identity still closes
-    assert np.allclose(data[:, 7], np.sum(data[:, 8:18], axis=1), atol=1e-12)
+    assert np.allclose(data[:, 7], np.sum(data[:, 8:19], axis=1), atol=1e-12)
 
 #-------------------------------------------------------------------------------
 def test_ascii_only_path(stella_version):
@@ -1017,7 +1106,7 @@ def test_ascii_only_path(stella_version):
     res = run_case(SPECIAL_FILES['ascii_only'], 'ascii_only', stella_version)
     assert res['energy'].exists(), '.energy file not produced.'
     data = np.loadtxt(res['energy'], dtype='float', comments='#')
-    assert data.shape[1] == 18
+    assert data.shape[1] == 19
     ds = xr.open_dataset(res['nc'])
     energy_vars = [v for v in ds.variables if 'kxkyz' in v or 'vmu' in v or 'particle_energy' in v or 'field_energy' in v]
     assert not energy_vars, f'free-energy NetCDF vars should be absent, got {energy_vars}'
@@ -1029,7 +1118,7 @@ def test_xy_only_without_kxkyz(stella_version):
     res = run_case(SPECIAL_FILES['xy_only'], 'xy_only', stella_version)
     assert res['energy'].exists(), '.energy file not produced.'
     data = np.loadtxt(res['energy'], dtype='float', comments='#')
-    assert data.shape[1] == 18
+    assert data.shape[1] == 19
     ds = xr.open_dataset(res['nc'])
     try:
         xy_vars = [v for v in ds.variables if v.endswith('_xy_z')]
@@ -1104,6 +1193,7 @@ REAL_SPACE_TERM_COLUMNS = {
     'streaming_xy_z': 'streaming',
     'mirror_xy_z': 'mirror',
     'drifts_xy_z': 'drifts',
+    'parallel_bc_xy_z': 'parallel_bc',
 }
 
 def test_real_space_energy_terms(result):

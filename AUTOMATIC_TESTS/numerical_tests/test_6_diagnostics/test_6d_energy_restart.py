@@ -4,7 +4,7 @@
 # Run a fully explicit linear deck for 20 steps continuously, then for
 # 10 steps followed by a restart for another 10 steps. The restarted '.energy'
 # file appends the post-restart rows; they must reproduce the continuous run
-# in all 18 columns. The first appended row must be a genuine finite difference
+# in all 19 columns. The first appended row must be a genuine finite difference
 # from the reconstructed tstart baseline, not (H - 0)/(t + 1).
 #
 # Both restart-file modes are covered:
@@ -24,7 +24,7 @@ with open(module_path, 'r') as file: exec(file.read())
 
 RESTART_STEP = 10
 NSTEP = 20
-NCOL = 18
+NCOL = 19
 # The rows after the restart start at this index (row 0 is t = tstart).
 FIRST_AFTER = RESTART_STEP + 1
 

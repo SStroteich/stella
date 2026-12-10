@@ -1736,6 +1736,10 @@ contains
          dim_names=[character(len=7)::"ky", "kx", "zed", "tube", "species", "t"], &
          start=[1, 1, 1, 1, 1, nout], &
          long_name="Drift/drifts term")
+      call write_energy_var(ncid, "parallel_bc_kxkyz", energy_diag%parallel_bc_kxkyz, &
+         dim_names=[character(len=7)::"ky", "kx", "zed", "tube", "species", "t"], &
+         start=[1, 1, 1, 1, 1, nout], &
+         long_name="Overwrite of the duplicated z points (chain joins, periodic ends)")
 #endif
    end subroutine write_energy_kxkyz_nc
 
@@ -1795,6 +1799,10 @@ contains
          dim_names=[character(len=7)::"x", "y", "zed", "tube", "species", "t"], &
          start=[1, 1, 1, 1, 1, nout], &
          long_name="Drift/drifts term density (unfolded; apply dV/V and 1/(nx*ny))")
+      call write_energy_var(ncid, "parallel_bc_xy_z", energy_diag%parallel_bc_xy_z, &
+         dim_names=[character(len=7)::"x", "y", "zed", "tube", "species", "t"], &
+         start=[1, 1, 1, 1, 1, nout], &
+         long_name="Overwrite of the duplicated z points density (unfolded; apply dV/V and 1/(nx*ny))")
 #endif
    end subroutine write_energy_xy_nc
 
@@ -1854,6 +1862,10 @@ contains
          dim_names=[character(len=7)::"vpa", "mu", "species", "t"], &
          start=[1, 1, 1, nout], &
          long_name="Drift/drifts term averaged over real space")
+      call write_energy_var(ncid, "parallel_bc_vmu", energy_diag%parallel_bc_vmu, &
+         dim_names=[character(len=7)::"vpa", "mu", "species", "t"], &
+         start=[1, 1, 1, nout], &
+         long_name="Overwrite of the duplicated z points averaged over real space")
 #endif
    end subroutine write_energy_vmu_nc
 

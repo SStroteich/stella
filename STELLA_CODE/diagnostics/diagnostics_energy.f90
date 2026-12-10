@@ -34,7 +34,7 @@
 !   col  5  dedt_particle = (P_g(t_n) - P_g(t_{n-1}))/(t_n - t_{n-1})
 !   col  6  dedt_field    = (E_chi(t_n) - E_chi(t_{n-1}))/(t_n - t_{n-1})
 !   col  7  dedt_total    = dedt_particle + dedt_field
-!   col  8  dedt_projected = sum(cols 9..18): explicit terms at t_n, implicit terms are solver-probe midpoint values
+!   col  8  dedt_projected = sum(cols 9..19): explicit terms at t_n, implicit terms are solver-probe midpoint values
 !   col  9  drive (wstar / background-gradient source)
 !   col 10  heat sources (nonlocal) -> 0 in the local flux-tube limit
 !   col 11  collisions
@@ -45,6 +45,8 @@
 !   col 16  parallel streaming
 !   col 17  mirror
 !   col 18  nonlinearity (ExB)
+!   col 19  parallel_bc: energy change of the overwrite of the duplicated z
+!           points (chain joins, ends of periodic modes), see below
 !
 ! The term columns are the full h-kernel projections (h,L_i g)_K:
 !     P_i = 0.5 (h,L_i g)_K,   full rate = 2 P_i = (h,L_i g)_K.
@@ -124,11 +126,22 @@
 ! Duplicated z points: the z = +-pi points of linked chain joins and of
 ! periodic (e.g. zonal) modes are stored twice, and the time advance
 ! overwrites one copy with the other after every step
-! (enforce_parallel_boundary_conditions). The rate of every explicit term goes
-! through the same linear operator before it is projected
-! (apply_parallel_bc_to_rate), so the energy change of the overwrite is counted
-! in the term that causes it. The implicit-operator and hyper-dissipation
-! probes are not changed.
+! (enforce_parallel_boundary_conditions). The term columns project the raw
+! explicit rates; the energy change of the overwrite is reported separately in
+! col 19 (parallel_bc) as <h | E(R) - R>, with R the sum of the explicit rates
+! and E the overwrite (apply_parallel_bc_to_rate). Each term column keeps its
+! own property (the ExB nonlinearity still conserves energy on every z plane);
+! parallel_bc is nonzero where the two copies of a point have different rates.
+! For streaming (ghost points from the linked segment), mirror, drifts and drive
+! the two copies have the same rate. The ExB nonlinearity does not: it is
+! evaluated per z plane, and the z = +pi and -pi planes hold different sets of
+! modes (the chain ends, and the k_y > 0 modes next to the zonal ends), so the
+! copied rate differs from the one it replaces. The nonlinearity conserves energy
+! on every plane, but the nonlinearity followed by the overwrite does not;
+! parallel_bc is that difference. It is zero without duplicated points (no
+! linked or periodic modes) and, for the nonlinearity, with self-periodic
+! boundaries, where the two planes hold the same modes. The implicit-operator
+! and hyper-dissipation probes are not included.
 !
 ! Implicit terms
 ! --------------
@@ -229,7 +242,7 @@ module diagnostics_energy
       real :: dedt_proj_sum
       real :: dedt_particle_sum, dedt_field_sum, dedt_total_sum
       real :: drive_sum, coll_sum, diss_vpa_sum, diss_zed_sum, diss_perp_sum
-      real :: nonlinearity_sum, streaming_sum, mirror_sum, drifts_sum
+      real :: nonlinearity_sum, streaming_sum, mirror_sum, drifts_sum, parallel_bc_sum
       real :: last_particle_energy, last_field_energy, last_total_energy, last_time
       logical :: first_energy_call
 
@@ -239,6 +252,7 @@ module diagnostics_energy
       real, dimension(:), allocatable :: drive_spec, coll_spec
       real, dimension(:), allocatable :: diss_vpa_spec, diss_zed_spec, diss_perp_spec
       real, dimension(:), allocatable :: nonlinearity_spec, streaming_spec, mirror_spec, drifts_spec
+      real, dimension(:), allocatable :: parallel_bc_spec
 
       !> Per-species prefactor (dens*temp)
       real, dimension(:), allocatable :: factor_spec
@@ -251,6 +265,8 @@ module diagnostics_energy
       !> time-advance scratch (g0..g4) and must not mutate the simulation
       !> arrays (gnew, phi, apar, bpar, fields_updated, wgts_vpa).
       complex, dimension(:, :, :, :, :), allocatable :: g_work, h_work, rhs_work, product_work, g_increment_work
+      !> Sum of the explicit term rates, for the parallel_bc column.
+      complex, dimension(:, :, :, :, :), allocatable :: rhs_explicit_work
       complex, dimension(:, :, :, :), allocatable :: phi_work, apar_work, bpar_work
       complex, dimension(:, :, :), allocatable :: vmu_work
 
@@ -273,6 +289,7 @@ module diagnostics_energy
       real, dimension(:, :, :, :, :), allocatable :: diss_perp_kxkyz
       real, dimension(:, :, :, :, :), allocatable :: nonlinearity_kxkyz
       real, dimension(:, :, :, :, :), allocatable :: streaming_kxkyz, mirror_kxkyz, drifts_kxkyz
+      real, dimension(:, :, :, :, :), allocatable :: parallel_bc_kxkyz
       real, dimension(:, :, :, :, :), allocatable :: field_energy_kxkyz
 
       !> Real-space energy densities (unfolded: no dVolume/volume_total and no
@@ -289,6 +306,7 @@ module diagnostics_energy
       real, dimension(:, :, :, :, :), allocatable :: drive_xy_z, coll_xy_z
       real, dimension(:, :, :, :, :), allocatable :: diss_vpa_xy_z, diss_zed_xy_z, diss_perp_xy_z
       real, dimension(:, :, :, :, :), allocatable :: nonlinearity_xy_z, streaming_xy_z, mirror_xy_z, drifts_xy_z
+      real, dimension(:, :, :, :, :), allocatable :: parallel_bc_xy_z
 
       !> Per-mode (vmu representation) closure terms,
       !> (vpa,mu,species). Written to NetCDF when write_energy_vmu.
@@ -299,6 +317,7 @@ module diagnostics_energy
       real, dimension(:, :, :), allocatable :: diss_perp_vmu
       real, dimension(:, :, :), allocatable :: nonlinearity_vmu
       real, dimension(:, :, :), allocatable :: streaming_vmu, mirror_vmu, drifts_vmu
+      real, dimension(:, :, :), allocatable :: parallel_bc_vmu
       real, dimension(:, :, :), allocatable :: field_energy_vmu
       real, dimension(:, :, :), allocatable :: field_energy_vmu_dummy
 
@@ -366,9 +385,9 @@ contains
             call open_output_file(energy_diag%energy_species_units(is), '.energy_species_' // energy_diag%energy_species_labels(is), .not. restart)
             ! On a restart the file is appended to and already has its header.
             if (.not. restart) then
-               write (energy_diag%energy_species_units(is), '(A)') '# 12 columns: time, energy, dedt_proj,'
+               write (energy_diag%energy_species_units(is), '(A)') '# 13 columns: time, energy, dedt_proj,'
                write (energy_diag%energy_species_units(is), '(A)') '#            drive, collisions, diss_vpa, diss_zed, diss_perp,'
-               write (energy_diag%energy_species_units(is), '(A)') '#            nonlinearity, streaming, mirror, drifts'
+               write (energy_diag%energy_species_units(is), '(A)') '#            nonlinearity, streaming, mirror, drifts, parallel_bc'
                call flush_output_file(energy_diag%energy_species_units(is))
             end if
          end do
@@ -385,6 +404,7 @@ contains
       if (.not. allocated(energy_diag%streaming_spec)) allocate (energy_diag%streaming_spec(nspec)); energy_diag%streaming_spec = 0.
       if (.not. allocated(energy_diag%mirror_spec)) allocate (energy_diag%mirror_spec(nspec)); energy_diag%mirror_spec = 0.
       if (.not. allocated(energy_diag%drifts_spec)) allocate (energy_diag%drifts_spec(nspec)); energy_diag%drifts_spec = 0.
+      if (.not. allocated(energy_diag%parallel_bc_spec)) allocate (energy_diag%parallel_bc_spec(nspec)); energy_diag%parallel_bc_spec = 0.
 
       if (.not. allocated(energy_diag%factor_spec)) allocate (energy_diag%factor_spec(nspec)); energy_diag%factor_spec = 0.
 
@@ -409,6 +429,10 @@ contains
       if (.not. allocated(energy_diag%g_increment_work)) then
          allocate (energy_diag%g_increment_work(naky, nakx, -nzgrid:nzgrid, ntubes, vmu_lo%llim_proc:vmu_lo%ulim_proc))
          energy_diag%g_increment_work = 0.
+      end if
+      if (.not. allocated(energy_diag%rhs_explicit_work)) then
+         allocate (energy_diag%rhs_explicit_work(naky, nakx, -nzgrid:nzgrid, ntubes, vmu_lo%llim_proc:vmu_lo%ulim_proc))
+         energy_diag%rhs_explicit_work = 0.
       end if
       if (.not. allocated(energy_diag%h_work)) then
          allocate (energy_diag%h_work(naky, nakx, -nzgrid:nzgrid, ntubes, vmu_lo%llim_proc:vmu_lo%ulim_proc))
@@ -515,6 +539,7 @@ contains
       if (.not. allocated(energy_diag%streaming_kxkyz)) allocate (energy_diag%streaming_kxkyz(naky, nakx, -nzgrid:nzgrid, ntubes, nspec))
       if (.not. allocated(energy_diag%mirror_kxkyz)) allocate (energy_diag%mirror_kxkyz(naky, nakx, -nzgrid:nzgrid, ntubes, nspec))
       if (.not. allocated(energy_diag%drifts_kxkyz)) allocate (energy_diag%drifts_kxkyz(naky, nakx, -nzgrid:nzgrid, ntubes, nspec))
+      if (.not. allocated(energy_diag%parallel_bc_kxkyz)) allocate (energy_diag%parallel_bc_kxkyz(naky, nakx, -nzgrid:nzgrid, ntubes, nspec))
       if (.not. allocated(energy_diag%field_energy_kxkyz)) allocate (energy_diag%field_energy_kxkyz(naky, nakx, -nzgrid:nzgrid, ntubes, 1))
       end if
 
@@ -568,6 +593,10 @@ contains
             allocate (energy_diag%drifts_xy_z(nx, ny, -nzgrid:nzgrid, ntubes, nspec))
             energy_diag%drifts_xy_z = 0.
          end if
+         if (.not. allocated(energy_diag%parallel_bc_xy_z)) then
+            allocate (energy_diag%parallel_bc_xy_z(nx, ny, -nzgrid:nzgrid, ntubes, nspec))
+            energy_diag%parallel_bc_xy_z = 0.
+         end if
       end if
 
       if (write_energy_vmu) then
@@ -582,6 +611,7 @@ contains
          if (.not. allocated(energy_diag%streaming_vmu)) allocate (energy_diag%streaming_vmu(nvpa, nmu, nspec))
          if (.not. allocated(energy_diag%mirror_vmu)) allocate (energy_diag%mirror_vmu(nvpa, nmu, nspec))
          if (.not. allocated(energy_diag%drifts_vmu)) allocate (energy_diag%drifts_vmu(nvpa, nmu, nspec))
+         if (.not. allocated(energy_diag%parallel_bc_vmu)) allocate (energy_diag%parallel_bc_vmu(nvpa, nmu, nspec))
          if (.not. allocated(energy_diag%field_energy_vmu)) allocate (energy_diag%field_energy_vmu(nvpa, nmu, 1))
          if (.not. allocated(energy_diag%field_energy_vmu_dummy)) allocate (energy_diag%field_energy_vmu_dummy(nvpa, nmu, 1))
       end if
@@ -602,6 +632,7 @@ contains
       energy_diag%streaming_sum = 0.
       energy_diag%mirror_sum = 0.
       energy_diag%drifts_sum = 0.
+      energy_diag%parallel_bc_sum = 0.
       energy_diag%last_particle_energy = 0.
       energy_diag%last_field_energy = 0.
       energy_diag%last_total_energy = 0.
@@ -1168,20 +1199,20 @@ contains
 
    end subroutine probe_implicit_operator
 
-   !> Turn an explicit term's rate into the rate the time advance actually applies.
+   !> Apply the overwrite of the duplicated z points to a rate (in place).
    !>
    !> Every z = +-pi point of a linked chain join, and both ends of a periodic
    !> (e.g. zonal) mode, are stored twice. The time advance re-imposes
    !> enforce_parallel_boundary_conditions on g after every step (the explicit
    !> advance also on the input of every Runge-Kutta stage): one copy of each
    !> duplicated point is overwritten by the other. The two copies of g are equal
-   !> at t_n, but the term rates at them are not (the upwind z stencils differ on
-   !> the two sides), so projecting the raw rate counts a change of g that the
-   !> scheme never makes. The operator is linear and leaves g(t_n) unchanged, so
-   !> the change of g over a step is the operator applied to the rate. Applying it
-   !> here puts the energy change of the overwrite into the term that causes it;
-   !> without it that change is in no column (a residual of ~2e-3 of the injected
-   !> energy at the duplicated points in saturated nonlinear runs).
+   !> at t_n, but the nonlinear rates at them are not (the z = +pi and -pi planes
+   !> hold different sets of modes), so projecting the raw rate counts a change
+   !> of g that the scheme never makes. The operator is linear and leaves g(t_n) unchanged, so
+   !> the change of g over a step is the operator applied to the rate. The
+   !> parallel_bc column projects E(R) - R; without it that change is in no column
+   !> (a residual of ~2e-3 of the injected energy at the duplicated points in
+   !> saturated nonlinear runs).
    subroutine apply_parallel_bc_to_rate(rate)
 
       use parallelisation_layouts, only: vmu_lo
@@ -1287,7 +1318,7 @@ contains
       real :: particle_energy
       real :: dedt_proj_sum
       real :: drive_sum, coll_sum, diss_vpa_sum, diss_zed_sum, diss_perp_sum
-      real :: nonlinearity_sum, streaming_sum, mirror_sum, drifts_sum
+      real :: nonlinearity_sum, streaming_sum, mirror_sum, drifts_sum, parallel_bc_sum
       real :: heat_sources_sum, total_energy
       real :: lump_sum
       real :: lump_dg_max, lump_rc_max, lump_rs_max, lump_inverse_error
@@ -1344,6 +1375,7 @@ contains
          energy_diag%streaming_kxkyz = 0.
          energy_diag%mirror_kxkyz = 0.
          energy_diag%drifts_kxkyz = 0.
+         energy_diag%parallel_bc_kxkyz = 0.
       end if
       if (write_energy_xy) then
          energy_diag%field_energy_xy_z = 0.
@@ -1358,6 +1390,7 @@ contains
          energy_diag%streaming_xy_z = 0.
          energy_diag%mirror_xy_z = 0.
          energy_diag%drifts_xy_z = 0.
+         energy_diag%parallel_bc_xy_z = 0.
       end if
       if (write_energy_vmu) then
          energy_diag%particle_energy_vmu = 0.
@@ -1371,6 +1404,7 @@ contains
          energy_diag%streaming_vmu = 0.
          energy_diag%mirror_vmu = 0.
          energy_diag%drifts_vmu = 0.
+         energy_diag%parallel_bc_vmu = 0.
       end if
 
       particle_energy = 0.
@@ -1384,6 +1418,9 @@ contains
       streaming_sum = 0.
       mirror_sum = 0.
       drifts_sum = 0.
+      parallel_bc_sum = 0.
+      energy_diag%parallel_bc_spec = 0.
+      energy_diag%rhs_explicit_work = 0.
       heat_sources_sum = 0.
       total_energy = 0.
 
@@ -1476,7 +1513,7 @@ contains
             call advance_wdrift_and_wstar_explicit_flux_tube(energy_diag%g_work, phi, energy_diag%apar_work, &
                                                              mod_bpar, term_rhs, term='drive', time_it=.false.)
             term_rhs = term_rhs / code_dt
-            call apply_parallel_bc_to_rate(term_rhs)
+            energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%drive_spec, drive_sum, &
                                            energy_diag%drive_kxkyz, write_energy_xy, energy_diag%drive_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%drive_vmu)
@@ -1499,7 +1536,7 @@ contains
                term_rhs = 0.
                call advance_collisions_explicit(g, phi, mod_bpar, term_rhs)
                term_rhs = term_rhs / code_dt
-               call apply_parallel_bc_to_rate(term_rhs)
+               energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%coll_spec, coll_sum, &
                                               energy_diag%coll_kxkyz, write_energy_xy, energy_diag%coll_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%coll_vmu)
@@ -1562,7 +1599,7 @@ contains
             term_rhs = 0.
             call advance_ExB_nonlinearity(g, term_rhs, restart_time_step, istep, phi, mod_bpar, adjust_time_step=.false.)
             term_rhs = term_rhs / code_dt
-            call apply_parallel_bc_to_rate(term_rhs)
+            energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%nonlinearity_spec, nonlinearity_sum, &
                                            energy_diag%nonlinearity_kxkyz, write_energy_xy, energy_diag%nonlinearity_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%nonlinearity_vmu)
@@ -1627,7 +1664,7 @@ contains
                term_rhs = 0.
                call advance_parallel_streaming_explicit(g, phi, mod_bpar, term_rhs)
                term_rhs = term_rhs / code_dt
-               call apply_parallel_bc_to_rate(term_rhs)
+               energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%streaming_spec, streaming_sum, &
                                               energy_diag%streaming_kxkyz, write_energy_xy, energy_diag%streaming_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%streaming_vmu)
@@ -1651,7 +1688,7 @@ contains
                term_rhs = 0.
                call advance_mirror_explicit(g, term_rhs)
                term_rhs = term_rhs / code_dt
-               call apply_parallel_bc_to_rate(term_rhs)
+               energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%mirror_spec, mirror_sum, &
                                               energy_diag%mirror_kxkyz, write_energy_xy, energy_diag%mirror_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%mirror_vmu)
@@ -1681,7 +1718,7 @@ contains
             call advance_wdrift_and_wstar_explicit_flux_tube(energy_diag%g_work, phi, energy_diag%apar_work, &
                                                              mod_bpar, term_rhs, term='drift', time_it=.false.)
             term_rhs = term_rhs / code_dt
-            call apply_parallel_bc_to_rate(term_rhs)
+            energy_diag%rhs_explicit_work = energy_diag%rhs_explicit_work + term_rhs
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%drifts_spec, drifts_sum, &
                                            energy_diag%drifts_kxkyz, write_energy_xy, energy_diag%drifts_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%drifts_vmu)
@@ -1692,24 +1729,40 @@ contains
          if (energy_diagnostics_debug) call time_message(.false., time_energy_terms(:, 9), 'energy drifts')
 
          !--------------------------------------------------------------------
+         ! col 19: parallel_bc. The time advance overwrites one copy of every
+         ! duplicated z point (chain joins, ends of periodic modes) after each
+         ! step (enforce_parallel_boundary_conditions). The rate it actually
+         ! applies is E(R), R = sum of the explicit rates above; the term
+         ! columns project R, so the overwrite contributes <h | E(R) - R>.
+         !--------------------------------------------------------------------
+         term_rhs = energy_diag%rhs_explicit_work
+         call apply_parallel_bc_to_rate(term_rhs)
+         term_rhs = term_rhs - energy_diag%rhs_explicit_work
+         call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%parallel_bc_spec, parallel_bc_sum, &
+                                  energy_diag%parallel_bc_kxkyz, write_energy_xy, energy_diag%parallel_bc_xy_z)
+         if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%parallel_bc_vmu)
+
+         !--------------------------------------------------------------------
          ! col 8: dedt_projected = <h | RHS(t_n)>_K = sum of the full-rate
          ! per-term columns (col 10 heat_sources = 0 in the flux-tube limit).
          ! This is a projection identity, not a closure claim.
          !--------------------------------------------------------------------
          dedt_proj_sum = drive_sum + heat_sources_sum + coll_sum + diss_vpa_sum + diss_zed_sum + diss_perp_sum + &
-                          nonlinearity_sum + streaming_sum + mirror_sum + drifts_sum
+                          nonlinearity_sum + streaming_sum + mirror_sum + drifts_sum + parallel_bc_sum
          energy_diag%dedt_proj_sum = dedt_proj_sum
 
          ! Per-species dedt_projected = sum of per-species term projections
          energy_diag%dedt_proj_spec = energy_diag%drive_spec + energy_diag%coll_spec + energy_diag%diss_vpa_spec + &
                                       energy_diag%diss_zed_spec + energy_diag%diss_perp_spec + energy_diag%nonlinearity_spec + &
-                                      energy_diag%streaming_spec + energy_diag%mirror_spec + energy_diag%drifts_spec
+                                      energy_diag%streaming_spec + energy_diag%mirror_spec + energy_diag%drifts_spec + &
+                                      energy_diag%parallel_bc_spec
 
          ! Per-mode dedt_projected = sum of per-mode term projections
          if (allocated(energy_diag%dedt_proj_kxkyz)) then
             energy_diag%dedt_proj_kxkyz = energy_diag%drive_kxkyz + energy_diag%coll_kxkyz + energy_diag%diss_vpa_kxkyz + &
                                           energy_diag%diss_zed_kxkyz + energy_diag%diss_perp_kxkyz + energy_diag%nonlinearity_kxkyz + &
-                                          energy_diag%streaming_kxkyz + energy_diag%mirror_kxkyz + energy_diag%drifts_kxkyz
+                                          energy_diag%streaming_kxkyz + energy_diag%mirror_kxkyz + energy_diag%drifts_kxkyz + &
+                                          energy_diag%parallel_bc_kxkyz
          end if
          ! The same identity is linear, so the real-space map of dH/dt is the
          ! sum of the term maps. No extra transforms are needed.
@@ -1717,12 +1770,13 @@ contains
             energy_diag%dedt_proj_xy_z = energy_diag%drive_xy_z + energy_diag%coll_xy_z + &
                energy_diag%diss_vpa_xy_z + energy_diag%diss_zed_xy_z + energy_diag%diss_perp_xy_z + &
                energy_diag%nonlinearity_xy_z + energy_diag%streaming_xy_z + energy_diag%mirror_xy_z + &
-               energy_diag%drifts_xy_z
+               energy_diag%drifts_xy_z + energy_diag%parallel_bc_xy_z
          end if
          if (write_energy_vmu) then
             energy_diag%dedt_proj_vmu = energy_diag%drive_vmu + energy_diag%coll_vmu + energy_diag%diss_vpa_vmu + &
                                         energy_diag%diss_zed_vmu + energy_diag%diss_perp_vmu + energy_diag%nonlinearity_vmu + &
-                                        energy_diag%streaming_vmu + energy_diag%mirror_vmu + energy_diag%drifts_vmu
+                                        energy_diag%streaming_vmu + energy_diag%mirror_vmu + energy_diag%drifts_vmu + &
+                                        energy_diag%parallel_bc_vmu
          end if
 
       end if
@@ -1766,11 +1820,11 @@ contains
       end if
 
       !--------------------------------------------------------------------
-      ! ASCII output: 18 columns
+      ! ASCII output: 19 columns
       !   time, particle_energy, field_energy, total_energy, dedt_particle,
       !   dedt_field, dedt_total, dedt_projected, drive, heat_sources,
       !   collisions, diss_vpa, diss_zed, diss_perp, drifts, streaming,
-      !   mirror, nonlinearity
+      !   mirror, nonlinearity, parallel_bc
       !
       ! particle_energy = P_g, field_energy = E_chi, total_energy = W_total.
       ! dedt_total is the exact two-level change of W_total. dedt_projected and
@@ -1778,23 +1832,23 @@ contains
       ! agree with dedt_total only to O(dt) on a fully explicit deck.
       !--------------------------------------------------------------------
       if (proc0) then
-         write (energy_unit, '(18e20.8E3)') code_time, particle_energy, energy_diag%field_energy_sum, total_energy, &
+         write (energy_unit, '(19e20.8E3)') code_time, particle_energy, energy_diag%field_energy_sum, total_energy, &
             energy_diag%dedt_particle_sum, energy_diag%dedt_field_sum, energy_diag%dedt_total_sum, dedt_proj_sum, &
             drive_sum, heat_sources_sum, coll_sum, diss_vpa_sum, diss_zed_sum, &
-            diss_perp_sum, drifts_sum, streaming_sum, mirror_sum, nonlinearity_sum
+            diss_perp_sum, drifts_sum, streaming_sum, mirror_sum, nonlinearity_sum, parallel_bc_sum
          call flush_output_file(energy_unit)
       end if
 
       ! Per-species ascii files (optional)
       if (proc0 .and. allocated(energy_diag%energy_species_units)) then
          do is = 1, nspec
-            write (energy_diag%energy_species_units(is), '(12e15.6E3)') &
+            write (energy_diag%energy_species_units(is), '(13e15.6E3)') &
                code_time, energy_diag%energy_spec(is), energy_diag%dedt_proj_spec(is), &
                energy_diag%drive_spec(is), energy_diag%coll_spec(is), &
                energy_diag%diss_vpa_spec(is), energy_diag%diss_zed_spec(is), &
                energy_diag%diss_perp_spec(is), energy_diag%nonlinearity_spec(is), &
                energy_diag%streaming_spec(is), energy_diag%mirror_spec(is), &
-               energy_diag%drifts_spec(is)
+               energy_diag%drifts_spec(is), energy_diag%parallel_bc_spec(is)
          end do
          do is = 1, nspec
             call flush_output_file(energy_diag%energy_species_units(is))
@@ -1823,6 +1877,7 @@ contains
       if (allocated(energy_diag%streaming_spec)) deallocate (energy_diag%streaming_spec)
       if (allocated(energy_diag%mirror_spec)) deallocate (energy_diag%mirror_spec)
       if (allocated(energy_diag%drifts_spec)) deallocate (energy_diag%drifts_spec)
+      if (allocated(energy_diag%parallel_bc_spec)) deallocate (energy_diag%parallel_bc_spec)
       if (allocated(energy_diag%factor_spec)) deallocate (energy_diag%factor_spec)
 
       if (allocated(energy_diag%particle_energy_kxkyz)) deallocate (energy_diag%particle_energy_kxkyz)
@@ -1836,6 +1891,7 @@ contains
       if (allocated(energy_diag%streaming_kxkyz)) deallocate (energy_diag%streaming_kxkyz)
       if (allocated(energy_diag%mirror_kxkyz)) deallocate (energy_diag%mirror_kxkyz)
       if (allocated(energy_diag%drifts_kxkyz)) deallocate (energy_diag%drifts_kxkyz)
+      if (allocated(energy_diag%parallel_bc_kxkyz)) deallocate (energy_diag%parallel_bc_kxkyz)
       if (allocated(energy_diag%field_energy_kxkyz)) deallocate (energy_diag%field_energy_kxkyz)
       if (allocated(energy_diag%field_energy_xy_z)) deallocate (energy_diag%field_energy_xy_z)
       if (allocated(energy_diag%particle_energy_xy_z)) deallocate (energy_diag%particle_energy_xy_z)
@@ -1849,6 +1905,7 @@ contains
       if (allocated(energy_diag%streaming_xy_z)) deallocate (energy_diag%streaming_xy_z)
       if (allocated(energy_diag%mirror_xy_z)) deallocate (energy_diag%mirror_xy_z)
       if (allocated(energy_diag%drifts_xy_z)) deallocate (energy_diag%drifts_xy_z)
+      if (allocated(energy_diag%parallel_bc_xy_z)) deallocate (energy_diag%parallel_bc_xy_z)
 
       if (allocated(energy_diag%particle_energy_vmu)) deallocate (energy_diag%particle_energy_vmu)
       if (allocated(energy_diag%dedt_proj_vmu)) deallocate (energy_diag%dedt_proj_vmu)
@@ -1861,6 +1918,8 @@ contains
       if (allocated(energy_diag%streaming_vmu)) deallocate (energy_diag%streaming_vmu)
       if (allocated(energy_diag%mirror_vmu)) deallocate (energy_diag%mirror_vmu)
       if (allocated(energy_diag%drifts_vmu)) deallocate (energy_diag%drifts_vmu)
+      if (allocated(energy_diag%parallel_bc_vmu)) deallocate (energy_diag%parallel_bc_vmu)
+      if (allocated(energy_diag%rhs_explicit_work)) deallocate (energy_diag%rhs_explicit_work)
       if (allocated(energy_diag%field_energy_vmu)) deallocate (energy_diag%field_energy_vmu)
       if (allocated(energy_diag%field_energy_vmu_dummy)) deallocate (energy_diag%field_energy_vmu_dummy)
 

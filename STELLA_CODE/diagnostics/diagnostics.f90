@@ -672,13 +672,13 @@ contains
       ! Open the '.energy' file
       call open_output_file(energy_unit, '.energy', overwrite)
 
-      ! Write the header to the '.energy' file (18 columns)
+      ! Write the header to the '.energy' file (19 columns)
       if (.not. restart) then
-         write (energy_unit, '(18a20)') '#time', 'particle_energy', 'field_energy', &
+         write (energy_unit, '(19a20)') '#time', 'particle_energy', 'field_energy', &
             'total_energy', 'dedt_particle', 'dedt_field', 'dedt_total', &
             'dedt_projected', 'drive', 'heat_sources', 'collisions', &
             'diss_vpa', 'diss_zed', 'diss_perp', 'drifts', 'streaming', &
-            'mirror', 'nonlinearity'
+            'mirror', 'nonlinearity', 'parallel_bc'
          write (energy_unit, '(A)') '# particle_energy = P_g = project(g,g); field_energy = E_chi = 0.5*lambda*|phi|^2.'
          write (energy_unit, '(A)') '# total_energy = W_total = P_g + E_chi; term columns are full-rate h-kernel (h,L_i g).'
          write (energy_unit, '(A)') '# Explicit terms are (h,L_i g); implicit streaming/mirror/collisions are solver-probe dW/dt (midpoint).'
@@ -686,6 +686,7 @@ contains
          write (energy_unit, '(A)') '# dedt_total and dedt_projected agree to O(dt) on fully explicit runs and with the implicit solver probes.'
          write (energy_unit, '(A)') '# With drifts_implicit, streaming/drifts/drive are split from the one implicit solve through its own z sweep.'
          write (energy_unit, '(A)') '# The first row (t = tstart) has dedt_particle = dedt_field = dedt_total = 0: no previous state.'
+         write (energy_unit, '(A)') '# parallel_bc = energy change of the overwrite of the duplicated z points (chain joins, periodic ends).'
       end if
 
    end subroutine open_energy_ascii_file

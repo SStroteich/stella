@@ -121,6 +121,15 @@
 ! 1/2 mode_fac Re(conj(phi_z) (A phi)_z) without dVolume and can be negative
 ! per z; its weighted sum is the energy. The real-space map transforms A phi.
 !
+! Duplicated z points: the z = +-pi points of linked chain joins and of
+! periodic (e.g. zonal) modes are stored twice, and the time advance
+! overwrites one copy with the other after every step
+! (enforce_parallel_boundary_conditions). The rate of every explicit term goes
+! through the same linear operator before it is projected
+! (apply_parallel_bc_to_rate), so the energy change of the overwrite is counted
+! in the term that causes it. The implicit-operator and hyper-dissipation
+! probes are not changed.
+!
 ! Implicit terms
 ! --------------
 ! Explicit terms keep the endpoint projection (h, L_i g)_K. For an implicit
@@ -1159,6 +1168,36 @@ contains
 
    end subroutine probe_implicit_operator
 
+   !> Turn an explicit term's rate into the rate the time advance actually applies.
+   !>
+   !> Every z = +-pi point of a linked chain join, and both ends of a periodic
+   !> (e.g. zonal) mode, are stored twice. The time advance re-imposes
+   !> enforce_parallel_boundary_conditions on g after every step (the explicit
+   !> advance also on the input of every Runge-Kutta stage): one copy of each
+   !> duplicated point is overwritten by the other. The two copies of g are equal
+   !> at t_n, but the term rates at them are not (the upwind z stencils differ on
+   !> the two sides), so projecting the raw rate counts a change of g that the
+   !> scheme never makes. The operator is linear and leaves g(t_n) unchanged, so
+   !> the change of g over a step is the operator applied to the rate. Applying it
+   !> here puts the energy change of the overwrite into the term that causes it;
+   !> without it that change is in no column (a residual of ~2e-3 of the injected
+   !> energy at the duplicated points in saturated nonlinear runs).
+   subroutine apply_parallel_bc_to_rate(rate)
+
+      use parallelisation_layouts, only: vmu_lo
+      use grids_z, only: nzgrid
+      use gyrokinetic_equation_explicit, only: enforce_parallel_boundary_conditions
+
+      implicit none
+
+      complex, dimension(:, :, -nzgrid:, :, vmu_lo%llim_proc:), intent(in out) :: rate
+
+      !-------------------------------------------------------------------------
+
+      call enforce_parallel_boundary_conditions(rate)
+
+   end subroutine apply_parallel_bc_to_rate
+
    !> Project one of the reconstructed implicit-term increments Delta g_i
    !> with the already computed midpoint h_mid, in full-rate units.
    subroutine project_probe_delta(delta, sum_spec, sum_total, term_kxkyz, term_vmu, term_xy_z, write_xy)
@@ -1437,6 +1476,7 @@ contains
             call advance_wdrift_and_wstar_explicit_flux_tube(energy_diag%g_work, phi, energy_diag%apar_work, &
                                                              mod_bpar, term_rhs, term='drive', time_it=.false.)
             term_rhs = term_rhs / code_dt
+            call apply_parallel_bc_to_rate(term_rhs)
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%drive_spec, drive_sum, &
                                            energy_diag%drive_kxkyz, write_energy_xy, energy_diag%drive_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%drive_vmu)
@@ -1459,6 +1499,7 @@ contains
                term_rhs = 0.
                call advance_collisions_explicit(g, phi, mod_bpar, term_rhs)
                term_rhs = term_rhs / code_dt
+               call apply_parallel_bc_to_rate(term_rhs)
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%coll_spec, coll_sum, &
                                               energy_diag%coll_kxkyz, write_energy_xy, energy_diag%coll_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%coll_vmu)
@@ -1521,6 +1562,7 @@ contains
             term_rhs = 0.
             call advance_ExB_nonlinearity(g, term_rhs, restart_time_step, istep, phi, mod_bpar, adjust_time_step=.false.)
             term_rhs = term_rhs / code_dt
+            call apply_parallel_bc_to_rate(term_rhs)
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%nonlinearity_spec, nonlinearity_sum, &
                                            energy_diag%nonlinearity_kxkyz, write_energy_xy, energy_diag%nonlinearity_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%nonlinearity_vmu)
@@ -1585,6 +1627,7 @@ contains
                term_rhs = 0.
                call advance_parallel_streaming_explicit(g, phi, mod_bpar, term_rhs)
                term_rhs = term_rhs / code_dt
+               call apply_parallel_bc_to_rate(term_rhs)
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%streaming_spec, streaming_sum, &
                                               energy_diag%streaming_kxkyz, write_energy_xy, energy_diag%streaming_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%streaming_vmu)
@@ -1608,6 +1651,7 @@ contains
                term_rhs = 0.
                call advance_mirror_explicit(g, term_rhs)
                term_rhs = term_rhs / code_dt
+               call apply_parallel_bc_to_rate(term_rhs)
                call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%mirror_spec, mirror_sum, &
                                               energy_diag%mirror_kxkyz, write_energy_xy, energy_diag%mirror_xy_z)
                if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%mirror_vmu)
@@ -1637,6 +1681,7 @@ contains
             call advance_wdrift_and_wstar_explicit_flux_tube(energy_diag%g_work, phi, energy_diag%apar_work, &
                                                              mod_bpar, term_rhs, term='drift', time_it=.false.)
             term_rhs = term_rhs / code_dt
+            call apply_parallel_bc_to_rate(term_rhs)
             call project_energy_term(h, term_rhs, factor_rate_spec, energy_diag%drifts_spec, drifts_sum, &
                                            energy_diag%drifts_kxkyz, write_energy_xy, energy_diag%drifts_xy_z)
             if (write_energy_vmu) call get_one_energy_term_vmu(h, term_rhs, factor_rate_spec, energy_diag%drifts_vmu)
